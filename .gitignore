@@ -1,0 +1,6 @@
+.claude
+agent/.venv
+agent/.python-version
+agent/uv.lock
+dist/
+.DS_Store

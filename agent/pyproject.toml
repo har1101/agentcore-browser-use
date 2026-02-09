@@ -1,0 +1,11 @@
+[project]
+name = "agent"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.13.4"
+dependencies = [
+    "bedrock-agentcore>=1.2.1",
+    "strands-agents>=1.25.0",
+    "strands-agents-tools>=0.2.20",
+]

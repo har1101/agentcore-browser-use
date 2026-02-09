@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "AgentCore Browser Use",
+  "version": "1.0.0",
+  "description": "AgentCoreエージェントでブラウザを操作",
+  "permissions": [
+    "activeTab",
+    "tabs",
+    "sidePanel",
+    "scripting",
+    "clipboardWrite",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://*.execute-api.*.amazonaws.com/*"
+  ],
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "AgentCore Browser Use"
+  }
+}
