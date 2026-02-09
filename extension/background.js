@@ -1,5 +1,5 @@
 // --- 設定 ---
-const API_BASE_URL = "https://bafmej43d1.execute-api.ap-northeast-1.amazonaws.com/prod";
+const API_BASE_URL = "https://xxxxxxxx.execute-api.ap-northeast-1.amazonaws.com/prod";
 
 // サイドパネルを開く
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
@@ -48,11 +48,60 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 });
 
-async function handleChatStream({ prompt, tabId }) {
-  await ensureContentScript(tabId);
-  const sessionId = getSessionId(tabId);
-  const pageInfo = await getPageInfo(tabId);
+// ページ遷移後にタブの読み込み完了を待つ
+function waitForTabLoad(tabId, timeout = 5000) {
+  return new Promise((resolve) => {
+    chrome.tabs.get(tabId).then((tab) => {
+      if (tab.status === "complete") return resolve();
+      const listener = (id, info) => {
+        if (id === tabId && info.status === "complete") {
+          chrome.tabs.onUpdated.removeListener(listener);
+          resolve();
+        }
+      };
+      chrome.tabs.onUpdated.addListener(listener);
+      setTimeout(() => {
+        chrome.tabs.onUpdated.removeListener(listener);
+        resolve();
+      }, timeout);
+    });
+  });
+}
 
+// ─── エージェントループ: 1コマンドずつ実行 → 結果フィードバック → 次のステップ ───
+
+async function handleChatStream({ prompt, tabId }) {
+  let currentPrompt = prompt;
+  const MAX_ITERATIONS = 10;
+
+  for (let i = 0; i < MAX_ITERATIONS; i++) {
+    await ensureContentScript(tabId);
+    const sessionId = getSessionId(tabId);
+    const pageInfo = await getPageInfo(tabId);
+
+    const { pendingCommands, hadError } = await streamOneRound(
+      currentPrompt, pageInfo, sessionId, tabId
+    );
+
+    if (hadError || !pendingCommands) break;
+
+    const results = await processAgentResponse({ commands: pendingCommands }, tabId);
+    if (!results) break; // ユーザーが拒否
+
+    // ページ遷移を待ってから次のターンへ
+    await waitForTabLoad(tabId);
+
+    const resultText = results.map((r) => r.status || r.text || "完了").join(", ");
+    currentPrompt = `コマンド実行結果: ${resultText}\n次のステップがあれば続けてください。なければ完了と報告してください。`;
+  }
+
+  // ループ終了 → send ボタンを再有効化
+  chrome.runtime.sendMessage({ type: "STREAM_EVENT", tabId, data: { type: "done" } });
+}
+
+// ─── 1ラウンドの SSE ストリーミング ───
+
+async function streamOneRound(prompt, pageInfo, sessionId, tabId) {
   let response;
   try {
     response = await fetch(`${API_BASE_URL}/chat`, {
@@ -62,23 +111,20 @@ async function handleChatStream({ prompt, tabId }) {
     });
   } catch (err) {
     chrome.runtime.sendMessage({
-      type: "STREAM_EVENT",
-      tabId,
+      type: "STREAM_EVENT", tabId,
       data: { type: "error", message: err.message },
     });
-    return;
+    return { pendingCommands: null, hadError: true };
   }
 
   if (!response.ok) {
     chrome.runtime.sendMessage({
-      type: "STREAM_EVENT",
-      tabId,
+      type: "STREAM_EVENT", tabId,
       data: { type: "error", message: `API error: ${response.status}` },
     });
-    return;
+    return { pendingCommands: null, hadError: true };
   }
 
-  // SSE をパースしてサイドパネルに中継
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -89,65 +135,56 @@ async function handleChatStream({ prompt, tabId }) {
     if (done) break;
 
     buffer += decoder.decode(value, { stream: true });
-    // \r\n と \n の両方に対応
     const events = buffer.split(/\r?\n\r?\n/);
-    buffer = events.pop(); // 未完了分を残す
+    buffer = events.pop();
 
     for (const event of events) {
-      const dataLine = event
-        .split(/\r?\n/)
-        .find((l) => l.startsWith("data: "));
+      const dataLine = event.split(/\r?\n/).find((l) => l.startsWith("data: "));
       if (!dataLine) continue;
 
       let parsed;
       try {
         parsed = JSON.parse(dataLine.slice(6));
       } catch {
-        // Python repr 文字列や部分JSON等はスキップ
         continue;
       }
 
-      // カスタムイベント（session / done / error）
-      if (parsed.type === "session" || parsed.type === "done" || parsed.type === "error") {
+      // session はセッション管理 + 転送、error は転送して中断
+      if (parsed.type === "session" || parsed.type === "error") {
         if (parsed.type === "session" && parsed.sessionId) {
           sessions.set(tabId, parsed.sessionId);
         }
         chrome.runtime.sendMessage({ type: "STREAM_EVENT", tabId, data: parsed });
+        if (parsed.type === "error") return { pendingCommands: null, hadError: true };
         continue;
       }
 
-      // コマンドイベント検出（ストリーム終了後にまとめて処理）
+      // done はサイドパネルに転送しない（ループ側で制御）
+      if (parsed.type === "done") continue;
+
+      // コマンドイベント蓄積
       if (parsed.commands && Array.isArray(parsed.commands)) {
         pendingCommands = parsed.commands;
         continue;
       }
 
-      // AgentCore Strands イベントからテキスト抽出
+      // テキスト抽出 + サイドパネルに転送
       let text = null;
-
-      // パターン1: Strands data イベント {"data": "テキスト"}
       if (typeof parsed.data === "string") {
         text = parsed.data;
-      }
-      // パターン2: Raw モデルイベント {"event": {"contentBlockDelta": {"delta": {"text": "..."}}}}
-      else if (parsed?.event?.contentBlockDelta?.delta?.text) {
+      } else if (parsed?.event?.contentBlockDelta?.delta?.text) {
         text = parsed.event.contentBlockDelta.delta.text;
       }
-
       if (text) {
         chrome.runtime.sendMessage({
-          type: "STREAM_EVENT",
-          tabId,
+          type: "STREAM_EVENT", tabId,
           data: { type: "text", content: text },
         });
       }
     }
   }
 
-  // ストリーム終了後、蓄積したコマンドを処理
-  if (pendingCommands) {
-    await processAgentResponse({ commands: pendingCommands }, tabId);
-  }
+  return { pendingCommands, hadError: false };
 }
 
 // ─── コマンド実行 ───
@@ -155,7 +192,7 @@ async function handleChatStream({ prompt, tabId }) {
 async function processAgentResponse(responseData, tabId) {
   const { commands } = responseData;
 
-  if (!commands || commands.length === 0) return;
+  if (!commands || commands.length === 0) return null;
 
   // allowlist にないアクションは拒否
   const unknownCmds = commands.filter((cmd) => !ALLOWED_ACTIONS.has(cmd.action));
@@ -168,19 +205,28 @@ async function processAgentResponse(responseData, tabId) {
         results: [{ status: `不明なアクション: ${unknownCmds.map((c) => c.action).join(", ")}` }],
       },
     });
-    return;
+    return null;
   }
 
   // 承認が必要なコマンドが含まれているか？
   const needsApproval = commands.some((cmd) => REQUIRES_APPROVAL.has(cmd.action));
 
   if (needsApproval) {
+    // セレクタをラベルに解決（表示用）
+    let labeledCommands = commands;
+    try {
+      labeledCommands = await chrome.tabs.sendMessage(tabId, {
+        action: "resolveCommandLabels",
+        commands,
+      });
+    } catch {}
+
     // サイドパネルにプレビュー表示 → ユーザーが承認/拒否するまで待機
     const approved = await new Promise((resolve) => {
       chrome.runtime.sendMessage({
         type: "STREAM_EVENT",
         tabId,
-        data: { type: "command_preview", commands },
+        data: { type: "command_preview", commands: labeledCommands },
       });
       const listener = (msg) => {
         if (msg.type === "CONFIRM_EXECUTE" || msg.type === "REJECT_EXECUTE") {
@@ -197,7 +243,7 @@ async function processAgentResponse(responseData, tabId) {
         tabId,
         data: { type: "command_results", results: [{ status: "ユーザーにより拒否されました。" }] },
       });
-      return;
+      return null;
     }
   }
 
@@ -225,6 +271,8 @@ async function processAgentResponse(responseData, tabId) {
     tabId,
     data: { type: "command_results", results },
   });
+
+  return results;
 }
 
 async function getPageInfo(tabId) {

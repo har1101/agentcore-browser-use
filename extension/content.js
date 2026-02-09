@@ -11,54 +11,81 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // ─── DOM 要約: エージェントがセレクタを正確に指定できるよう要素情報を収集 ───
 
 function getPageSummary() {
-  const MAX = 30; // 各カテゴリの最大件数
+  const MAX = 50;
   const result = { links: [], buttons: [], inputs: [], headings: [] };
 
-  // セレクタ生成: id > nth-of-type > tag
-  function sel(el) {
+  // 可視性チェック: display:none を除外、position:fixed は許可
+  function isVisible(el) {
+    if (el.offsetParent !== null) return true;
+    return getComputedStyle(el).position === "fixed";
+  }
+
+  // セレクタ生成: id > tag.class(ユニーク) > [data-testid] > 親からの nth-of-type
+  function sel(el, depth = 0) {
     if (el.id) return `#${CSS.escape(el.id)}`;
     const tag = el.tagName.toLowerCase();
+
+    // ユニークな class を探す
+    for (const cls of el.classList) {
+      if (document.querySelectorAll(`${tag}.${CSS.escape(cls)}`).length === 1) {
+        return `${tag}.${CSS.escape(cls)}`;
+      }
+    }
+
+    // data-testid
+    const testId = el.getAttribute("data-testid");
+    if (testId) return `[data-testid="${CSS.escape(testId)}"]`;
+
+    // 再帰上限
+    if (depth > 3) return tag;
+
     const parent = el.parentElement;
     if (parent) {
       const siblings = [...parent.children].filter((c) => c.tagName === el.tagName);
       if (siblings.length > 1) {
         const idx = siblings.indexOf(el) + 1;
-        return `${sel(parent)} > ${tag}:nth-of-type(${idx})`;
+        return `${sel(parent, depth + 1)} > ${tag}:nth-of-type(${idx})`;
       }
+      return `${sel(parent, depth + 1)} > ${tag}`;
     }
     return tag;
   }
 
   // リンク
-  const links = document.querySelectorAll("a[href]");
-  for (let i = 0; i < Math.min(links.length, MAX); i++) {
-    const a = links[i];
+  for (const a of document.querySelectorAll("a[href], [role='link']")) {
+    if (result.links.length >= MAX) break;
+    if (!isVisible(a)) continue;
     const text = a.textContent.trim().slice(0, 60);
     if (!text) continue;
-    result.links.push({ selector: sel(a), text, href: a.href.slice(0, 100) });
+    result.links.push({ selector: sel(a), text, href: (a.href || "").slice(0, 100) });
   }
 
   // ボタン
-  const buttons = document.querySelectorAll("button, [role='button'], input[type='submit'], input[type='button']");
-  for (let i = 0; i < Math.min(buttons.length, MAX); i++) {
-    const b = buttons[i];
-    const text = (b.textContent || b.value || "").trim().slice(0, 40);
+  for (const b of document.querySelectorAll(
+    "button, [role='button'], [role='tab'], [role='menuitem'], input[type='submit'], input[type='button']"
+  )) {
+    if (result.buttons.length >= MAX) break;
+    if (!isVisible(b)) continue;
+    const text = (b.textContent || b.value || b.getAttribute("aria-label") || "").trim().slice(0, 40);
     if (!text) continue;
     result.buttons.push({ selector: sel(b), text });
   }
 
   // 入力欄
-  const inputs = document.querySelectorAll("input:not([type='hidden']), textarea, select");
-  for (let i = 0; i < Math.min(inputs.length, MAX); i++) {
-    const inp = inputs[i];
+  for (const inp of document.querySelectorAll(
+    "input:not([type='hidden']), textarea, select, [contenteditable='true']"
+  )) {
+    if (result.inputs.length >= MAX) break;
+    if (!isVisible(inp)) continue;
     const label = inp.getAttribute("aria-label") || inp.getAttribute("placeholder") || inp.name || inp.type || "";
-    result.inputs.push({ selector: sel(inp), label: label.slice(0, 40), type: inp.type || inp.tagName.toLowerCase() });
+    const type = inp.type || (inp.hasAttribute("contenteditable") ? "contenteditable" : inp.tagName.toLowerCase());
+    result.inputs.push({ selector: sel(inp), label: label.slice(0, 40), type });
   }
 
   // 見出し
-  const headings = document.querySelectorAll("h1, h2, h3");
-  for (let i = 0; i < Math.min(headings.length, MAX); i++) {
-    const h = headings[i];
+  for (const h of document.querySelectorAll("h1, h2, h3")) {
+    if (result.headings.length >= MAX) break;
+    if (!isVisible(h)) continue;
     const text = h.textContent.trim().slice(0, 60);
     if (!text) continue;
     result.headings.push({ tag: h.tagName.toLowerCase(), text });
@@ -80,6 +107,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.action === "getPageSummary") {
     sendResponse(getPageSummary());
+    return;
+  }
+
+  if (message.action === "resolveCommandLabels") {
+    const results = message.commands.map((cmd) => {
+      const q = cmd.data?.query;
+      if (!q) return { ...cmd, label: "" };
+      const el = document.querySelector(q);
+      if (!el) return { ...cmd, label: q };
+      const text = (el.textContent || el.value || el.getAttribute("aria-label")
+        || el.getAttribute("placeholder") || "").trim().slice(0, 30);
+      const tag = el.tagName.toLowerCase();
+      return { ...cmd, label: text ? `「${text}」${tag}` : `${tag} 要素` };
+    });
+    sendResponse(results);
     return;
   }
 

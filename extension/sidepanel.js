@@ -72,6 +72,24 @@ function handleStreamEvent(data) {
 
 // ─── コマンドプレビュー＆承認 UI ───
 
+function formatCommand(cmd) {
+  const label = cmd.label || cmd.data?.query || "";
+  const v = cmd.data?.value || "";
+  switch (cmd.action) {
+    case "click":      return `クリック: ${label}`;
+    case "fillForm":   return `入力: ${label} に "${v}"`;
+    case "rewrite":    return `書き換え: ${label} を "${v}"`;
+    case "scroll":     return `スクロール: ${v}px`;
+    case "navigate":   return `ページ移動: ${v}`;
+    case "openNewTab": return `新タブで開く: ${v}`;
+    case "download":   return `ダウンロード: ${cmd.data?.query || ""}`;
+    case "copy":       return `コピー: "${v}"`;
+    case "getText":    return `テキスト取得: ${label}`;
+    case "waitFor":    return `要素を待機: ${label}`;
+    default:           return `${cmd.action}: ${label || v}`;
+  }
+}
+
 function showCommandPreview(commands) {
   // テキストストリーミング終了を確定
   currentAssistantEl = null;
@@ -89,8 +107,7 @@ function showCommandPreview(commands) {
   list.className = "command-list";
   for (const cmd of commands) {
     const li = document.createElement("li");
-    const detail = cmd.data?.query || cmd.data?.value || "";
-    li.textContent = `${cmd.action}: ${detail}`;
+    li.textContent = formatCommand(cmd);
     list.appendChild(li);
   }
   container.appendChild(list);
