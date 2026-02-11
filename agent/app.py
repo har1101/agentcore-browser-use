@@ -1,7 +1,11 @@
 from strands import Agent
+from strands.models import BedrockModel, CacheConfig
+from strands.types.content import SystemContentBlock
 from strands.hooks import HookProvider, HookRegistry, BeforeInvocationEvent, BeforeToolCallEvent
 from bedrock_agentcore.runtime import BedrockAgentCoreApp
+from strands_tools import current_time
 from browser_tools import browser_tools, reset_commands_queue, get_commands_queue
+from calendar_tools import calendar_tools
 
 app = BedrockAgentCoreApp()
 
@@ -29,9 +33,13 @@ class SingleBrowserActionHook(HookProvider):
                 )
 
 
-agent = Agent(
-    model='jp.anthropic.claude-haiku-4-5-20251001-v1:0',
-    system_prompt="""あなたはブラウザ操作を支援するAIアシスタントです。
+bedrock_model = BedrockModel(
+    model_id="jp.anthropic.claude-haiku-4-5-20251001-v1:0",
+    cache_tools="default",
+    cache_config=CacheConfig(strategy="auto"),
+)
+
+system_prompt_text = """あなたはブラウザ操作を支援するAIアシスタントです。
 ユーザーから送られるページ情報(URL、タイトル、選択テキスト)を元に、
 質問に回答してください。
 
@@ -42,8 +50,24 @@ agent = Agent(
 - セレクタは具体的に指定(id > class > tag の優先順）
 - 操作前に必ずユーザーに何をするか説明してください
 - 危険な操作（削除、送信等）は特に慎重に確認してください
-- ブラウザ操作は1ステップずつ実行し、結果を確認してから次に進んでください""",
-    tools=browser_tools,
+- ブラウザ操作は1ステップずつ実行し、結果を確認してから次に進んでください
+
+あなたは勤怠登録を依頼されることがあります。その際は以下の手順に沿って行動してください。
+1. current_timeツールで現在の日付をJSTで取得し、前日が何月何日何曜日だったかを把握します
+  - ただし、取得した日付が月曜日である場合は金曜日になります
+2. カレンダーツールで前日の予定を確認します
+3. 前日の日付を対象に、勤怠登録を行います
+  - 日付を選択します
+  - スケジュールから働いていた時間を算出し、入力します
+  - スケジュールに記載されていたタスク名と時間を入力します"""
+
+agent = Agent(
+    model=bedrock_model,
+    system_prompt=[
+        SystemContentBlock(text=system_prompt_text),
+        SystemContentBlock(cachePoint={"type": "default"}),
+    ],
+    tools=browser_tools + calendar_tools + [current_time],
     callback_handler=None,
     hooks=[SingleBrowserActionHook()],
 )
